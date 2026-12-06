@@ -7,8 +7,7 @@ from functools import partial
 from typing import Generator
 
 import sentry_sdk
-from sentry_sdk import capture_exception, set_tag
-from sentry_sdk.tracing import Span
+from sentry_sdk.traces import Span
 
 # Force immediate flushing of all print statements
 print = partial(builtins.print, flush=True)
@@ -49,15 +48,21 @@ SENTRY_DSN = os.environ.get("SENTRY_DSN", "")
 if SENTRY_DSN:
     sentry_sdk.init(
         dsn=SENTRY_DSN,
-        traces_sample_rate=1.0,  # Capture 100% of transactions for performance monitoring
+        traces_sample_rate=1.0,
         environment=os.environ.get("GITHUB_ENVIRONMENT", "production"),
         release=os.environ.get("GITHUB_SHA", "unknown"),
+        data_collection={"user_info": False, "stack_frame_variables": {"mode": "denylist"}},
     )
-    # Add GitHub context to Sentry events
-    set_tag("github.repository", os.environ.get("GITHUB_REPOSITORY", "unknown"))
-    set_tag("github.workflow", os.environ.get("GITHUB_WORKFLOW", "unknown"))
-    set_tag("github.run_id", os.environ.get("GITHUB_RUN_ID", "unknown"))
-    set_tag("github.job_id", os.environ.get("GITHUB_JOB", "unknown"))
+    for key, variable in {
+        "github.repository": "GITHUB_REPOSITORY",
+        "github.workflow": "GITHUB_WORKFLOW",
+        "github.run_id": "GITHUB_RUN_ID",
+        "github.job_id": "GITHUB_JOB",
+    }.items():
+        value = os.environ.get(variable, "unknown")
+        # Error events use tags; streamed spans use attributes.
+        sentry_sdk.set_tag(key, value)
+        sentry_sdk.set_attribute(key, value)
 
 
 # ======
@@ -134,15 +139,15 @@ def print_dh(caption: str = None) -> None:
 
 @contextmanager
 def recording(remove: str, op: str) -> Generator[Span, None, None]:
-    with sentry_sdk.start_span(description=f'Remove {remove}', op=op) as span:
+    with sentry_sdk.start_span(name=f"Remove {remove}", attributes={"sentry.op": op}) as span:
         before = get_available_space()
 
         yield span
 
         after = get_available_space()
         saved = after - before
-        span.set_data("saved_kb", saved)
-        span.set_data("saved_formatted", format_byte_count(saved))
+        span.set_attribute("saved_kb", saved)
+        span.set_attribute("saved_formatted", format_byte_count(saved))
         print_saved_space(saved, title=remove)
 
 
@@ -150,38 +155,42 @@ def run_command(cmd: list[str], error_msg: str = None):
     """Run a shell command and handle errors gracefully"""
     full_command = ' '.join(cmd)
     try:
-        with sentry_sdk.start_span(description=f"Command: {full_command}", op="command") as span:
-            span.set_data("command", full_command)
-            result = subprocess.run(cmd, check=True)
-            span.set_data("status", "success")
+        with sentry_sdk.start_span(
+            name=f"Command: {full_command}", attributes={"sentry.op": "command", "command": full_command}
+        ) as span:
+            subprocess.run(cmd, check=True)
+            span.set_attribute("status", "success")
             return True
     except subprocess.CalledProcessError as e:
         if error_msg:
             print(f"::warning::{error_msg}")
         if SENTRY_DSN:
-            with sentry_sdk.push_scope() as scope:
+            with sentry_sdk.new_scope() as scope:
                 scope.set_extra("command", full_command)
                 scope.set_extra("returncode", e.returncode)
-                scope.set_extra("stderr", e.stderr if hasattr(e, 'stderr') else None)
-                capture_exception(e)
+                scope.set_extra("stderr", e.stderr)
+                sentry_sdk.capture_exception(e)
         return False
 
 
 def main():
-    # Start a transaction to monitor the entire cleanup process
-    with sentry_sdk.start_transaction(op="cleanup", name="Disk Space Cleanup") as transaction:
+    with sentry_sdk.start_span(
+        name="Disk Space Cleanup", attributes={"sentry.op": "cleanup"}, parent_span=None
+    ) as cleanup_span:
         for name, value in get_inputs().items():
-            transaction.set_tag(f"input.{name}", str(value).lower())
+            cleanup_span.set_attribute(f"input.{name}", str(value).lower())
         remove_preinstalled_runtimes = PREINSTALLED_RUNTIMES or TOOL_CACHE
-        transaction.set_tag("cleanup.preinstalled_runtimes", str(remove_preinstalled_runtimes).lower())
+        cleanup_span.set_attribute("cleanup.preinstalled_runtimes", str(remove_preinstalled_runtimes).lower())
         print_inputs()
 
         # Display initial disk space stats
-        with sentry_sdk.start_span(description="Initial space measurement", op="cleanup.init") as span:
+        with sentry_sdk.start_span(
+            name="Initial space measurement", attributes={"sentry.op": "cleanup.init"}
+        ) as span:
             available_initial = get_available_space()
             available_root_initial = get_available_space('/')
-            span.set_data("initial_kb", available_initial)
-            span.set_data("initial_root_kb", available_root_initial)
+            span.set_attribute("initial_kb", available_initial)
+            span.set_attribute("initial_root_kb", available_root_initial)
 
             print_dh("BEFORE CLEAN-UP:")
             print()
@@ -205,7 +214,7 @@ def main():
         # Option: Remove large packages
         if LARGE_PACKAGES:
             with recording(remove="Large packages", op="cleanup.packages") as span:
-                span.set_data("dotnet_exempted", not DOTNET)
+                span.set_attribute("dotnet_exempted", not DOTNET)
                 apt_commands = []
                 if DOTNET:
                     apt_commands.extend([
@@ -233,10 +242,10 @@ def main():
                     full_command = ' '.join(cmd)
                     with recording(remove=f"Large Package: {full_command.removeprefix('sudo apt-get ')}",
                                    op="cleanup.packages.cmd") as cmd_span:
-                        cmd_span.set_data("command", full_command)
+                        cmd_span.set_attribute("command", full_command)
                         error_msg = f"The command [{full_command}] failed to complete successfully. Proceeding..."
                         success = run_command(cmd, error_msg)
-                        cmd_span.set_data("success", success)
+                        cmd_span.set_attribute("success", success)
 
         # Option: Remove Docker images
         if DOCKER_IMAGES:
@@ -251,13 +260,13 @@ def main():
         # Keep the span operation stable for existing Sentry dashboards.
         if remove_preinstalled_runtimes:
             with recording(remove="Pre-installed runtimes", op="cleanup.toolcache") as span:
-                span.set_data("deprecated_alias_used", TOOL_CACHE)
+                span.set_attribute("deprecated_alias_used", TOOL_CACHE)
                 agent_tools_dir = os.environ.get("AGENT_TOOLSDIRECTORY", "")
-                span.set_data("agent_tools_dir", agent_tools_dir)
+                span.set_attribute("agent_tools_dir", agent_tools_dir)
                 if agent_tools_dir:
                     run_command(["sudo", "rm", "-rf", agent_tools_dir])
                 else:
-                    span.set_data("skipped", True)
+                    span.set_attribute("skipped", True)
                     print("::warning::AGENT_TOOLSDIRECTORY is not set; "
                           "skipping pre-installed runtimes cleanup.")
 
@@ -269,17 +278,21 @@ def main():
                 run_command(["free", "-h"])
 
         # Output saved space statistic
-        with sentry_sdk.start_span(description="Calculate final statistics", op="cleanup.stats") as span:
+        with sentry_sdk.start_span(
+            name="Calculate final statistics", attributes={"sentry.op": "cleanup.stats"}
+        ) as span:
             available_end = get_available_space()
             available_root_end = get_available_space('/')
 
             root_saved = available_root_end - available_root_initial
             total_saved = available_end - available_initial
 
-            span.set_data("initial_kb", available_initial)
-            span.set_data("final_kb", available_end)
-            span.set_data("total_saved_kb", total_saved)
-            span.set_data("total_saved_formatted", format_byte_count(total_saved))
+            span.set_attributes({
+                "initial_kb": available_initial,
+                "final_kb": available_end,
+                "total_saved_kb": total_saved,
+                "total_saved_formatted": format_byte_count(total_saved),
+            })
 
             print()
             print_dh("AFTER CLEAN-UP:")
@@ -293,16 +306,16 @@ def main():
 
             print_inputs()
 
-        # Set the status and metrics on the transaction
-        transaction.set_tag("cleanup.success", "true")
-        transaction.set_data("total_kb_freed", total_saved)
-        transaction.set_data("total_freed_formatted", format_byte_count(total_saved))
+        cleanup_span.set_attributes({
+            "cleanup.success": "true",
+            "total_kb_freed": total_saved,
+            "total_freed_formatted": format_byte_count(total_saved),
+        })
 
 
 if __name__ == "__main__":
     try:
-        with sentry_sdk.start_span(description="Main execution", op="script.main"):
-            main()
+        main()
     except Exception as e:
         if SENTRY_DSN:
             sentry_sdk.capture_exception(e)

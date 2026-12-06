@@ -51,12 +51,15 @@ These changes follow upstream's v1-to-v2 migration; the examples use this fork's
 
 ## Sentry instrumentation
 
-Cleanup retains its transaction, per-option and per-package timing spans, command error capture, and freed-space measurements.
-Transactions include the GitHub repository, workflow, run, and job tags, plus `input.<input-name>` tags for all eight inputs.
-`cleanup.preinstalled_runtimes` records the effective value after resolving the two runtime inputs.
+With `SENTRY_DSN` set, the action uses Sentry Python SDK 3.x to stream a `Disk Space Cleanup` root span and child spans
+for cleanup options and commands. The root span records total space freed, `input.<input-name>` attributes for all eight
+inputs, and `cleanup.preinstalled_runtimes` for the effective value after resolving the two runtime inputs.
+The GitHub repository, workflow, run, and job are attributes on spans and tags on command error events.
+Self-hosted Sentry needs version 26.4.2 or later to receive these spans; see the
+[SDK migration guide](https://docs.sentry.io/platforms/python/migration/2.x-to-3.x/#self-hosted).
 
-The runtime-cleanup span retains its existing `cleanup.toolcache` operation so existing dashboards keep working.
-Its description uses the new name, and `deprecated_alias_used` records whether `tool-cache` was enabled.
+Both runtime inputs keep `cleanup.toolcache` as the span's `sentry.op` attribute.
+Its span name is `Remove Pre-installed runtimes`, and `deprecated_alias_used` records whether `tool-cache` was enabled.
 If `AGENT_TOOLSDIRECTORY` is missing or empty, cleanup is skipped with a warning and `skipped: true` on the span.
 
 ## Testing and upstream provenance

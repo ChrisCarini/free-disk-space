@@ -1,6 +1,8 @@
 import importlib
 import itertools
+import runpy
 import subprocess
+from collections import defaultdict
 from unittest.mock import Mock
 
 import pytest
@@ -49,6 +51,15 @@ class MemoryTransport(Transport):
             for item in envelope.items
             if item.headers["type"] == event_type
         ]
+
+    def spans_by_op(self):
+        sentry_sdk.flush()
+        spans = defaultdict(list)
+        for batch in self.events("span"):
+            for span in batch["items"]:
+                attributes = {key: attr["value"] for key, attr in span["attributes"].items()}
+                spans[attributes["sentry.op"]].append({**span, "attributes": attributes})
+        return spans
 
 
 class FakeCommands:
@@ -183,15 +194,17 @@ def test_all_canonical_combinations_preserve_commands_and_instrumentation(
         ])
     assert commands.cleanup_commands == expected
 
-    transaction, = telemetry.events("transaction")
+    spans = telemetry.spans_by_op()
+    root, = spans["cleanup"]
+    assert root["name"] == "Disk Space Cleanup"
+    assert root["is_segment"] is True
     for name, value in {**options, "tool-cache": False}.items():
-        assert transaction["tags"][f"input.{name}"] == str(value).lower()
-    assert transaction["tags"]["cleanup.preinstalled_runtimes"] == str(
+        assert root["attributes"][f"input.{name}"] == str(value).lower()
+    assert root["attributes"]["cleanup.preinstalled_runtimes"] == str(
         options["preinstalled-runtimes"]
     ).lower()
-    assert transaction["contexts"]["trace"]["data"]["total_kb_freed"] == commands.available_kb - 1000
+    assert root["attributes"]["total_kb_freed"] == commands.available_kb - 1000
 
-    spans = {span["op"]: span for span in transaction["spans"]}
     for name, op in {
         "android": "cleanup.android",
         "dotnet": "cleanup.dotnet",
@@ -203,10 +216,13 @@ def test_all_canonical_combinations_preserve_commands_and_instrumentation(
     }.items():
         assert (op in spans) is options[name]
         if options[name]:
-            assert spans[op]["data"]["saved_kb"] > 0
-            assert "saved_formatted" in spans[op]["data"]
+            span, = spans[op]
+            assert span["parent_span_id"] == root["span_id"]
+            assert span["attributes"]["saved_kb"] > 0
+            assert "saved_formatted" in span["attributes"]
     if options["large-packages"]:
-        assert spans["cleanup.packages"]["data"]["dotnet_exempted"] is not options["dotnet"]
+        package_span, = spans["cleanup.packages"]
+        assert package_span["attributes"]["dotnet_exempted"] is not options["dotnet"]
 
     output = capsys.readouterr().out
     assert ("::notice::dotnet: false" in output) is (
@@ -233,18 +249,19 @@ def test_runtime_alias_uses_or_semantics_warns_and_records_once(
     output = capsys.readouterr().out
     assert ("::warning::The 'tool-cache' input is deprecated" in output) is tool_cache
     assert ("until v3.0.0" in output) is tool_cache
-    transaction, = telemetry.events("transaction")
-    assert transaction["tags"]["input.preinstalled-runtimes"] == str(preinstalled_runtimes).lower()
-    assert transaction["tags"]["input.tool-cache"] == str(tool_cache).lower()
-    assert transaction["tags"]["cleanup.preinstalled_runtimes"] == str(enabled).lower()
-    runtime_spans = [span for span in transaction["spans"] if span["op"] == "cleanup.toolcache"]
+    spans = telemetry.spans_by_op()
+    root, = spans["cleanup"]
+    assert root["attributes"]["input.preinstalled-runtimes"] == str(preinstalled_runtimes).lower()
+    assert root["attributes"]["input.tool-cache"] == str(tool_cache).lower()
+    assert root["attributes"]["cleanup.preinstalled_runtimes"] == str(enabled).lower()
+    runtime_spans = spans["cleanup.toolcache"]
     assert len(runtime_spans) == int(enabled)
     if enabled:
         span, = runtime_spans
-        assert span["description"] == "Remove Pre-installed runtimes"
-        assert span["data"]["deprecated_alias_used"] is tool_cache
-        assert span["data"]["agent_tools_dir"] == "/opt/hostedtoolcache"
-        assert span["data"]["saved_kb"] == 100
+        assert span["name"] == "Remove Pre-installed runtimes"
+        assert span["attributes"]["deprecated_alias_used"] is tool_cache
+        assert span["attributes"]["agent_tools_dir"] == "/opt/hostedtoolcache"
+        assert span["attributes"]["saved_kb"] == 100
 
 
 @pytest.mark.parametrize("input_name", ["preinstalled-runtimes", "tool-cache"])
@@ -261,10 +278,9 @@ def test_missing_tool_directory_is_reported_without_running_rm(
 
     assert commands.cleanup_commands == []
     assert "::warning::AGENT_TOOLSDIRECTORY is not set" in capsys.readouterr().out
-    transaction, = telemetry.events("transaction")
-    span, = [span for span in transaction["spans"] if span["op"] == "cleanup.toolcache"]
-    assert span["data"]["skipped"] is True
-    assert span["data"]["saved_kb"] == 0
+    span, = telemetry.spans_by_op()["cleanup.toolcache"]
+    assert span["attributes"]["skipped"] is True
+    assert span["attributes"]["saved_kb"] == 0
 
 
 def test_tool_directory_with_spaces_is_passed_as_one_argument(cleanup, monkeypatch, commands):
@@ -293,25 +309,26 @@ def test_package_failure_is_captured_and_remaining_cleanup_continues(
     assert event["exception"]["values"][0]["type"] == "CalledProcessError"
     assert event["extra"]["command"] == " ".join(commands.failing_command)
     assert event["extra"]["returncode"] == 1
-    transaction, = telemetry.events("transaction")
+    assert event["extra"]["stderr"] == "Simulated command failure"
+    spans = telemetry.spans_by_op()
     failed_span, = [
-        span for span in transaction["spans"]
-        if span["op"] == "command" and span["data"]["command"] == " ".join(commands.failing_command)
+        span for span in spans["command"] if span["attributes"]["command"] == " ".join(commands.failing_command)
     ]
-    assert failed_span["status"] == "internal_error"
+    assert failed_span["status"] == "error"
     package_span, = [
-        span for span in transaction["spans"]
-        if span["op"] == "cleanup.packages.cmd" and span["data"]["command"] == " ".join(commands.failing_command)
+        span for span in spans["cleanup.packages.cmd"]
+        if span["attributes"]["command"] == " ".join(commands.failing_command)
     ]
-    assert package_span["data"]["success"] is False
-    assert package_span["data"]["saved_kb"] == 0
+    assert failed_span["parent_span_id"] == package_span["span_id"]
+    assert package_span["attributes"]["success"] is False
+    assert package_span["attributes"]["saved_kb"] == 0
 
 
-def test_sentry_initialization_preserves_github_context(cleanup, monkeypatch):
+def test_sentry_initialization_preserves_github_context(cleanup, monkeypatch, commands, telemetry):
+    configure(cleanup, monkeypatch, **{"preinstalled-runtimes": True})
+    commands.failing_command = RUNTIME_COMMAND
     initialize = Mock()
-    set_tag = Mock()
     monkeypatch.setattr(sentry_sdk, "init", initialize)
-    monkeypatch.setattr(sentry_sdk, "set_tag", set_tag)
     monkeypatch.setenv("SENTRY_DSN", "https://public@example.invalid/1")
     monkeypatch.setenv("GITHUB_ENVIRONMENT", "testing")
     monkeypatch.setenv("GITHUB_SHA", "test-sha")
@@ -323,20 +340,26 @@ def test_sentry_initialization_preserves_github_context(cleanup, monkeypatch):
     }.items():
         monkeypatch.setenv(key, value)
 
-    importlib.reload(cleanup)
+    runpy.run_module("free_disk_space", run_name="__main__")
 
     initialize.assert_called_once_with(
         dsn="https://public@example.invalid/1",
         traces_sample_rate=1.0,
         environment="testing",
         release="test-sha",
+        data_collection={"user_info": False, "stack_frame_variables": {"mode": "denylist"}},
     )
-    assert {call.args for call in set_tag.call_args_list} == {
-        ("github.repository", "example/action"),
-        ("github.workflow", "Test All Combinations"),
-        ("github.run_id", "123"),
-        ("github.job_id", "free-disk-space"),
-    }
+    root, = telemetry.spans_by_op()["cleanup"]
+    assert root["is_segment"] is True
+    event, = telemetry.events("event")
+    for key, value in {
+        "github.repository": "example/action",
+        "github.workflow": "Test All Combinations",
+        "github.run_id": "123",
+        "github.job_id": "free-disk-space",
+    }.items():
+        assert root["attributes"][key] == value
+        assert event["tags"][key] == value
 
 
 def test_sentry_initialization_is_optional(cleanup, monkeypatch):
